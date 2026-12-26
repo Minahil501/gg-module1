@@ -53,7 +53,7 @@ def post(client, data, crop=None, headers=KEY, name="leaf.jpg", farm_id=None):
 def check_success_shape(body):
     assert body["status"] in ("ok", "uncertain")
     for k in ["prediction", "top3", "crop_source", "detected_crop", "warnings", "message",
-              "model_version", "inference_ms", "request_id", "farm_id", "timestamp"]:
+              "model_version", "inference_ms", "request_id", "farm_id", "timestamp", "heatmap"]:
         assert k in body, k
     assert len(body["top3"]) == 3
     assert body["top3"][0]["confidence"] >= body["top3"][1]["confidence"] >= body["top3"][2]["confidence"]
@@ -211,3 +211,27 @@ def test_timestamp_format(client):
     parsed = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
     # UTC, not Pakistan local time, and roughly now.
     assert abs((datetime.now(timezone.utc) - parsed).total_seconds()) < 120
+
+
+def test_heatmap_points_at_the_first_answer(client):
+    body = post(client, leaf(), crop="wheat").json()
+    hm = body["heatmap"]
+    assert hm["class_id"] == body["top3"][0]["class_id"]
+    assert hm["area"] == "centre_square"
+    assert (hm["rows"], hm["cols"]) == (8, 8)
+    assert len(hm["values"]) == hm["rows"] and all(len(r) == hm["cols"] for r in hm["values"])
+    flat = [v for r in hm["values"] for v in r]
+    assert min(flat) >= 0 and max(flat) == 1
+
+
+def test_heatmap_does_not_change_the_answer(client):
+    import predict
+    p = app_module.state["predictor"]
+    plain = predict.GreenGuardPredictor(MODEL_DIR)
+    plain.cam_weights = None                      # same model, heatmap switched off
+    for crop in ("wheat", None):
+        a, b = p.predict(leaf(seed=3), crop), plain.predict(leaf(seed=3), crop)
+        assert b["heatmap"] is None
+        for r in (a, b):
+            r.pop("heatmap"); r.pop("inference_ms")
+        assert a == b

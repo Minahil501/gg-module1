@@ -108,16 +108,16 @@ pip install pytest httpx
 pytest -q
 ```
 
-18 test functions, 28 collected cases (two are parametrised). **28 passed** as of the last
+25 test functions, 35 collected cases (two are parametrised). **35 passed** as of the last
 run, against the real `model/model.onnx`.
 
 The whole module skips itself if `model/model.onnx` is missing, so a green run with no model is
-not a pass — check the output says 28 passed, not 28 skipped. Run `pytest tests/` rather than
+not a pass — check the output says 35 passed, not 35 skipped. Run `pytest tests/` rather than
 bare `pytest`, or it will also try to collect the superseded suite in `_archive_old_module1/`.
 
 They cover: health, auth, crop normalisation (`corn`→maize, `paddy`→rice), invalid crop,
 missing/empty/corrupt/truncated files, size limits, colour modes and formats, HEIC, EXIF
-rotation invariance, and the blur/low-light warnings.
+rotation invariance, the blur/low-light warnings, and the heatmap (shape, and that it never changes the answer).
 
 ## 5. How well does it actually work?
 

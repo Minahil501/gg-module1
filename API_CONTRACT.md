@@ -52,6 +52,10 @@ rotation is applied, transparency is flattened onto white, and 16-bit/float imag
   "warnings": [],
   "message": null,
   "model_version": "efficientnet_b0-1.0",
+  "heatmap": {
+    "class_id": "wheat_yellow_rust", "rows": 8, "cols": 8, "area": "centre_square",
+    "values": [[0.0, 0.04, 0.12, 0.3, 0.41, 0.22, 0.05, 0.0], "... 8 rows of 8 values ..."]
+  },
   "inference_ms": 14.2,
   "request_id": "3f9a1c2b7d4e"
 }
@@ -75,8 +79,9 @@ rotation is applied, transparency is flattened onto white, and 16-bit/float imag
 }
 ```
 
-Every key above is present on **every** 200 response. `prediction` and `farm_id` are the only
-ones that may be `null` — `farm_id` only when you did not send one. `top3` is always populated,
+Every key above is present on **every** 200 response (the uncertain example also carries
+`heatmap`, left out for space). `prediction`, `farm_id` and `heatmap` are the only ones that may
+be `null` — `farm_id` only when you did not send one. `top3` is always populated,
 `warnings` is always an array, and `message` is `null` unless `status` is `uncertain`.
 
 ### Field meanings
@@ -98,6 +103,7 @@ ones that may be `null` — `farm_id` only when you did not send one. `top3` is 
 | `farm_id` | exactly what you sent, unchanged, or `null` if you sent nothing. Never invented by this service |
 | `timestamp` | when the prediction completed. ISO 8601, **UTC**, second precision (`2026-09-26T04:55:12Z`) — convert to Pakistan time for display, store one timezone |
 | `request_id` | 12 hex chars, on every response including errors. Quote it when reporting a problem |
+| `heatmap` | where on the photo the model looked for `top3[0]` (the prediction when `status` is `ok`). `values` is a `rows` × `cols` grid, top row first, each 0–1: 1 = the area that added most to that class's score, 0 = nothing. It covers the **centre square** of the photo (after EXIF rotation), the part the model sees; stretch it over that square. `null` if the model found no positive evidence anywhere. See "Heatmap" below |
 
 ### How the decision is made
 
@@ -173,6 +179,17 @@ attached. They are appended to `message` as extra advice only when the result wa
 uncertain.
 
 ---
+
+## Heatmap
+
+A class activation map (Zhou et al., 2016). The model ends in feature maps → global average
+pool → one linear layer, so weighting each of the 1,280 final feature maps (8 × 8 each) by that
+class's classifier weight gives exactly how much each part of the image added to the class's
+score. It comes from the same single model run as the prediction: no retraining, no extra run,
+and the probabilities are unchanged (checked on 120 test predictions).
+
+What it is not: proof that the answer is right. It shows where the model looked. If the warm area
+sits on soil, a hand or the background instead of the leaf, the photo is the problem.
 
 ## Errors
 

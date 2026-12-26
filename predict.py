@@ -7,8 +7,9 @@ Pipeline for every uploaded photo
   Stage 3  quality    : sharpness and brightness checks (warnings only)
   Stage 4  model input: resize shorter side, centre crop, scale, normalise, NCHW  (read from config.json)
   Then     postprocess: optional crop filter + mismatch check, confidence threshold, response JSON
+  Also     heatmap    : where on the photo the model looked for its top answer (class activation map)
 
-Only needs numpy, Pillow and onnxruntime (pillow-heif optional, for iPhone HEIC photos).
+Needs numpy, Pillow, onnx and onnxruntime (pillow-heif optional, for iPhone HEIC photos).
 """
 import io
 import json
@@ -17,7 +18,9 @@ import time
 from pathlib import Path
 
 import numpy as np
+import onnx
 import onnxruntime as ort
+from onnx import TensorProto, helper, numpy_helper
 from PIL import Image, ImageOps
 
 try:  # iPhone photos (HEIC); optional
@@ -40,6 +43,38 @@ QUALITY_HINTS = {
     "LOW_LIGHT": "The photo is too dark — take it in daylight.",
     "OVEREXPOSED": "The photo is too bright — avoid direct sunlight on the leaf or the camera.",
 }
+
+
+def heatmap_graph(model_path):
+    """The model with its last feature maps added as a second output, plus the classifier weights.
+
+    EfficientNet-B0 ends in   feature maps -> GlobalAveragePool -> Flatten -> Gemm -> Softmax.
+    Because the classifier is linear on the averaged maps, the class activation map
+    (Zhou et al., 2016, "Learning Deep Features for Discriminative Localization") is
+    exact: weighting each feature map by the class's classifier weight shows how much
+    each part of the image added to that class's score. No gradients, no retraining,
+    and the probabilities are unchanged. Returns (model bytes, classifier weights) or
+    (None, None) if the graph does not end that way.
+    """
+    m = onnx.load(str(model_path))
+    nodes = {o: n for n in m.graph.node for o in n.output}
+    gemms = [n for n in m.graph.node if n.op_type == "Gemm"]
+    if len(gemms) != 1:
+        return None, None
+    gemm = gemms[0]
+    flatten = nodes.get(gemm.input[0])
+    pool = nodes.get(flatten.input[0]) if flatten is not None and flatten.op_type == "Flatten" else None
+    if pool is None or pool.op_type != "GlobalAveragePool":
+        return None, None
+    inits = {i.name: i for i in m.graph.initializer}
+    if gemm.input[1] not in inits:
+        return None, None
+    weights = numpy_helper.to_array(inits[gemm.input[1]]).astype(np.float32)
+    trans_b = next((helper.get_attribute_value(a) for a in gemm.attribute if a.name == "transB"), 0)
+    if not trans_b:
+        weights = weights.T                                     # always (classes, channels)
+    m.graph.output.append(helper.make_tensor_value_info(pool.input[0], TensorProto.FLOAT, None))
+    return m.SerializeToString(), weights
 
 
 class PredictionError(Exception):
@@ -95,7 +130,10 @@ class GreenGuardPredictor:
         # ONNX Runtime session (thread-safe, loaded once)
         so = ort.SessionOptions()
         so.intra_op_num_threads = int(threads or os.getenv("ORT_THREADS", 2))
-        self.session = ort.InferenceSession(str(model_dir / "model.onnx"), so,
+        # The heatmap needs the last feature maps as an extra output; the first output
+        # (the probabilities) is the same either way.
+        model_bytes, self.cam_weights = heatmap_graph(model_dir / "model.onnx")
+        self.session = ort.InferenceSession(model_bytes or str(model_dir / "model.onnx"), so,
                                             providers=["CPUExecutionProvider"])
         self.input_name = self.session.get_inputs()[0].name
         n_out = self.session.get_outputs()[0].shape[-1]
@@ -217,13 +255,39 @@ class GreenGuardPredictor:
         return x.transpose(2, 0, 1)[None].astype(np.float32)   # (1, 3, H, W)
 
     def probs_from_image(self, im):
-        probs = self.session.run(None, {self.input_name: self.to_tensor(im)})[0][0].astype(np.float64)
+        return self.run_model(im)[0]
+
+    def run_model(self, im):
+        """(probabilities, last feature maps or None) for one image."""
+        outputs = self.session.run(None, {self.input_name: self.to_tensor(im)})
+        probs = outputs[0][0].astype(np.float64)
+        features = outputs[1][0] if len(outputs) > 1 else None
         if len(self.suppressed):
             # Zero then renormalise, so what is left is still a probability
             # distribution and crop_mass keeps its meaning downstream.
             probs[self.suppressed] = 0.0
             probs /= max(probs.sum(), 1e-12)
-        return probs
+        return probs, features
+
+    # ---------- heatmap ----------
+    def heatmap(self, features, class_index):
+        """Where the model looked for one class, as a small grid of 0-1 values.
+
+        The grid covers the centre square of the photo, the part the model sees after
+        the centre crop. 1 is the area that added most to the class's score; 0 means
+        it added nothing (negative evidence is cut to 0). None when the model has no
+        positive evidence anywhere, or no feature output.
+        """
+        if features is None or self.cam_weights is None:
+            return None
+        cam = np.tensordot(self.cam_weights[class_index], features, axes=1)   # (rows, cols)
+        cam = np.maximum(cam, 0.0)
+        peak = float(cam.max())
+        if peak <= 0.0:
+            return None
+        cam /= peak
+        return {"class_id": self.labels[class_index], "rows": int(cam.shape[0]), "cols": int(cam.shape[1]),
+                "area": "centre_square", "values": [[round(float(v), 3) for v in row] for row in cam]}
 
     # ---------- full prediction ----------
     def predict(self, data: bytes, crop=None) -> dict:
@@ -231,7 +295,7 @@ class GreenGuardPredictor:
         crop = self.normalize_crop(crop)
         im = self.load_image(data)
         warnings = self.quality_warnings(self.quality_scores(im))
-        probs = self.probs_from_image(im)
+        probs, features = self.run_model(im)
 
         crop_mass = {c: float(probs[idx].sum()) for c, idx in self.crop_idx.items()}
         detected = max(crop_mass, key=crop_mass.get)
@@ -263,5 +327,7 @@ class GreenGuardPredictor:
                 hints = [QUALITY_HINTS[w] for w in warnings if w in QUALITY_HINTS]
                 result["message"] = " ".join([UNCERTAIN_MESSAGE] + hints)
 
+        # For the class the farmer is shown first: the prediction, or the top of the shortlist.
+        result["heatmap"] = self.heatmap(features, self.labels.index(result["top3"][0]["class_id"]))
         result["inference_ms"] = round((time.perf_counter() - t0) * 1000, 1)
         return result
